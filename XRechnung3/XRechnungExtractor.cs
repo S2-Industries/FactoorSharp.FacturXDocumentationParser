@@ -137,7 +137,7 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
                     }
                 default:
                     {
-                        xsdParser.ParseCii(xsdPath);
+                        spec.Elements = xsdParser.ParseCii(xsdPath);
                         break;
                     }
             }

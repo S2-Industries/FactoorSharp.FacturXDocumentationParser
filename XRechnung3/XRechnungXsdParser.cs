@@ -67,6 +67,7 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
         {
             RootXsdFileName = "UBL-Invoice-2.1.xsd",
             RootElementPrefix = "ubl",
+            ExpandSharedTypesOnce = true,
             NamespacePrefixes = new Dictionary<string, string>
         {
             { "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2", "ubl" },
@@ -85,6 +86,7 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
         {
             RootXsdFileName = "UBL-CreditNote-2.1.xsd",
             RootElementPrefix = "cn",
+            ExpandSharedTypesOnce = true,
             NamespacePrefixes = new Dictionary<string, string>
         {
             { "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2", "cn" },
@@ -200,15 +202,22 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
             _GlobalElements.Clear();
             _GlobalElementNamespace.Clear();
 
-            LoadSchemas(xsdDirectory);
-
             string rootXsdPath = Path.Combine(xsdDirectory, options.RootXsdFileName);
             if (!File.Exists(rootXsdPath))
             {
-                throw new FileNotFoundException(
-                    $"Root XSD not found: {rootXsdPath}. Ensure the XSD directory contains '{options.RootXsdFileName}'.",
-                    rootXsdPath);
+                rootXsdPath = Directory
+                    .EnumerateFiles(xsdDirectory, options.RootXsdFileName, SearchOption.AllDirectories)
+                    .FirstOrDefault();
+
+                if (string.IsNullOrEmpty(rootXsdPath))
+                {
+                    throw new FileNotFoundException(
+                        $"Root XSD not found: '{options.RootXsdFileName}' was not found in '{xsdDirectory}' or any of its subdirectories.",
+                        options.RootXsdFileName);
+                }
             }
+
+            LoadSchemas(xsdDirectory, rootXsdPath);
 
             XDocument rootXsd = XDocument.Load(rootXsdPath);
             XElement rootElementDeclaration = rootXsd.Root?.Elements(_Xs + "element").FirstOrDefault();
@@ -229,15 +238,57 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
                 XsdCardinality = new Cardinality("1", "1")
             };
 
-            ExpandChildren(root, rootTypeName, options, new HashSet<string>());
+            ExpandHierarchy(root, rootTypeName, options);
 
             return new List<Element> { root };
         } // !Parse()
 
-        private void LoadSchemas(string xsdDirectory)
+        private void LoadSchemas(string xsdDirectory, string rootXsdPath)
         {
-            foreach (string xsdFile in Directory.GetFiles(xsdDirectory, "*.xsd"))
+            // Files already processed, keyed by absolute path, to avoid loading any schema twice
+            // and to break import/include cycles.
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Queue<string> pending = new Queue<string>();
+
+            void Enqueue(string path)
             {
+                string full;
+                try
+                {
+                    full = Path.GetFullPath(path);
+                }
+                catch (ArgumentException)
+                {
+                    return;
+                }
+                catch (NotSupportedException)
+                {
+                    return;
+                }
+                catch (PathTooLongException)
+                {
+                    return;
+                }
+
+                if (File.Exists(full) && seen.Add(full))
+                {
+                    pending.Enqueue(full);
+                }
+            }
+
+            // Seed with the root schema and every schema co-located in the directory tree, then
+            // transitively follow <xsd:import>/<xsd:include> references. The latter is essential
+            // for schema sets such as UBL where the root in 'maindoc' imports siblings in
+            // '../common', which a directory scan rooted at 'maindoc' would never reach.
+            Enqueue(rootXsdPath);
+            foreach (string xsdFile in Directory.GetFiles(xsdDirectory, "*.xsd", SearchOption.AllDirectories))
+            {
+                Enqueue(xsdFile);
+            }
+
+            while (pending.Count > 0)
+            {
+                string xsdFile = pending.Dequeue();
                 XDocument document;
 
                 try
@@ -283,115 +334,269 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
                         _GlobalElementNamespace[name] = targetNamespace;
                     }
                 }
+
+                // Follow imported/included schemas, resolving relative locations against the
+                // directory of the file that references them.
+                string baseDirectory = Path.GetDirectoryName(xsdFile) ?? xsdDirectory;
+                foreach (XElement reference in document.Root.Elements(_Xs + "import")
+                    .Concat(document.Root.Elements(_Xs + "include")))
+                {
+                    string schemaLocation = reference.Attribute("schemaLocation")?.Value;
+                    if (string.IsNullOrWhiteSpace(schemaLocation)
+                        || schemaLocation.Contains("://"))
+                    {
+                        // Skip absolute URLs (e.g. w3.org xmldsig); only local files are resolvable.
+                        continue;
+                    }
+
+                    Enqueue(Path.Combine(baseDirectory, schemaLocation));
+                }
             }
         } // !LoadSchemas()
 
-        private void ExpandChildren(
-            Element parent,
-            string typeName,
-            XsdParserOptions options,
-            HashSet<string> visitedTypes)
+        /// <summary>
+        /// Builds the element hierarchy below <paramref name="root"/> using a breadth-first
+        /// traversal of the complex-type graph.
+        /// </summary>
+        /// <remarks>
+        /// Breadth-first order guarantees that, when <see cref="XsdParserOptions.ExpandSharedTypesOnce"/>
+        /// is enabled, each complex type is fully expanded at its <em>shallowest</em> occurrence
+        /// (e.g. the top-level <c>cac:InvoiceLine</c>) rather than at some arbitrary deeply nested
+        /// reference reached first by a depth-first walk.
+        /// </remarks>
+        private void ExpandHierarchy(Element root, string rootTypeName, XsdParserOptions options)
         {
-            if (string.IsNullOrEmpty(typeName) || !_ComplexTypes.TryGetValue(typeName, out XElement complexType))
+            // Shared guard for ExpandSharedTypesOnce: a complex type is expanded only the first
+            // (shallowest) time it is dequeued; later occurrences remain leaves.
+            HashSet<string> globalVisited = new HashSet<string>(StringComparer.Ordinal);
+
+            Queue<PendingExpansion> queue = new Queue<PendingExpansion>();
+            queue.Enqueue(new PendingExpansion(root, rootTypeName, new HashSet<string>(StringComparer.Ordinal)));
+
+            while (queue.Count > 0)
             {
-                return;
-            }
+                PendingExpansion current = queue.Dequeue();
+                Element parent = current.Parent;
+                string typeName = current.TypeName;
 
-            if (!visitedTypes.Add(typeName))
-            {
-                return;
-            }
-
-            IEnumerable<XElement> elementDeclarations = CollectElementDeclarations(complexType);
-
-            foreach (XElement elementDeclaration in elementDeclarations)
-            {
-                string childName;
-                string childTypeName;
-                string namespacePrefix;
-                int minOccurs = ParseOccurs(elementDeclaration.Attribute("minOccurs")?.Value, 1);
-                int maxOccurs = ParseOccurs(elementDeclaration.Attribute("maxOccurs")?.Value, 1);
-
-                string referencedElement = elementDeclaration.Attribute("ref")?.Value ?? string.Empty;
-                if (referencedElement.Length > 0)
+                if (string.IsNullOrEmpty(typeName) || !_ComplexTypes.TryGetValue(typeName, out XElement complexType))
                 {
-                    string referencedLocalName = StripPrefix(referencedElement);
-                    string referencedPrefix = GetPrefixFromQName(referencedElement);
+                    continue;
+                }
 
-                    if (!string.IsNullOrEmpty(referencedPrefix))
+                HashSet<string> childPathTypes;
+                if (options.ExpandSharedTypesOnce)
+                {
+                    // Expand each complex type at most once across the whole document.
+                    if (!globalVisited.Add(typeName))
                     {
-                        namespacePrefix = referencedPrefix;
-                    }
-                    else if (_GlobalElementNamespace.TryGetValue(referencedLocalName, out string elementNamespace)
-                        && !string.IsNullOrEmpty(elementNamespace))
-                    {
-                        namespacePrefix = ResolvePrefix(elementNamespace, options);
-                    }
-                    else
-                    {
-                        namespacePrefix = options.RootElementPrefix;
+                        continue;
                     }
 
-                    childName = referencedLocalName;
-                    childTypeName = string.Empty;
-
-                    if (_GlobalElements.TryGetValue(referencedLocalName, out XElement globalElement))
-                    {
-                        string globalType = globalElement.Attribute("type")?.Value;
-                        childTypeName = globalType == null ? string.Empty : StripPrefix(globalType);
-                    }
+                    childPathTypes = current.PathTypes;
                 }
                 else
                 {
-                    childName = elementDeclaration.Attribute("name")?.Value;
+                    // Per-path cycle guard: stop when a type repeats along the current path.
+                    if (current.PathTypes.Contains(typeName))
+                    {
+                        continue;
+                    }
+
+                    childPathTypes = new HashSet<string>(current.PathTypes, StringComparer.Ordinal) { typeName };
+                }
+
+                foreach (XElement elementDeclaration in CollectElementDeclarations(complexType))
+                {
+                    string childName;
+                    string childTypeName;
+                    string namespacePrefix;
+                    // Fallback source for the CCTS documentation when the local element declaration
+                    // (the 'ref') carries no annotation: the referenced global element declaration.
+                    XElement annotationFallback = null;
+                    int minOccurs = ParseOccurs(elementDeclaration.Attribute("minOccurs")?.Value, 1);
+                    int maxOccurs = ParseOccurs(elementDeclaration.Attribute("maxOccurs")?.Value, 1);
+
+                    string referencedElement = elementDeclaration.Attribute("ref")?.Value ?? string.Empty;
+                    if (referencedElement.Length > 0)
+                    {
+                        string referencedLocalName = StripPrefix(referencedElement);
+                        string referencedPrefix = GetPrefixFromQName(referencedElement);
+
+                        if (!string.IsNullOrEmpty(referencedPrefix))
+                        {
+                            namespacePrefix = referencedPrefix;
+                        }
+                        else if (_GlobalElementNamespace.TryGetValue(referencedLocalName, out string elementNamespace)
+                            && !string.IsNullOrEmpty(elementNamespace))
+                        {
+                            namespacePrefix = ResolvePrefix(elementNamespace, options);
+                        }
+                        else
+                        {
+                            namespacePrefix = options.RootElementPrefix;
+                        }
+
+                        childName = referencedLocalName;
+                        childTypeName = string.Empty;
+
+                        if (_GlobalElements.TryGetValue(referencedLocalName, out XElement globalElement))
+                        {
+                            string globalType = globalElement.Attribute("type")?.Value;
+                            childTypeName = globalType == null ? string.Empty : StripPrefix(globalType);
+                            annotationFallback = globalElement;
+                        }
+                    }
+                    else
+                    {
+                        childName = elementDeclaration.Attribute("name")?.Value;
+                        if (string.IsNullOrEmpty(childName))
+                        {
+                            continue;
+                        }
+
+                        string rawType = elementDeclaration.Attribute("type")?.Value;
+                        childTypeName = rawType == null ? string.Empty : StripPrefix(rawType);
+
+                        if (!string.IsNullOrEmpty(childTypeName)
+                            && _TypeNamespace.TryGetValue(childTypeName, out string typeNamespace)
+                            && !string.IsNullOrEmpty(typeNamespace))
+                        {
+                            namespacePrefix = ResolvePrefix(typeNamespace, options);
+                        }
+                        else
+                        {
+                            string parentTypeNamespace = _TypeNamespace.TryGetValue(typeName, out string parentNamespace)
+                                ? parentNamespace
+                                : string.Empty;
+                            namespacePrefix = ResolvePrefix(parentTypeNamespace, options);
+                        }
+                    }
+
                     if (string.IsNullOrEmpty(childName))
                     {
                         continue;
                     }
 
-                    string rawType = elementDeclaration.Attribute("type")?.Value;
-                    childTypeName = rawType == null ? string.Empty : StripPrefix(rawType);
+                    string childXPath = string.Concat(parent.XPath, "/", namespacePrefix, ":", childName);
 
-                    if (!string.IsNullOrEmpty(childTypeName)
-                        && _TypeNamespace.TryGetValue(childTypeName, out string typeNamespace)
-                        && !string.IsNullOrEmpty(typeNamespace))
+                    Element child = new Element
                     {
-                        namespacePrefix = ResolvePrefix(typeNamespace, options);
-                    }
-                    else
+                        Name = $"{namespacePrefix}:{childName}",
+                        XPath = childXPath,
+                        TypeName = childTypeName ?? string.Empty,
+                        XsdCardinality = new Cardinality(minOccurs.ToString(), maxOccurs.ToString())
+                    };
+
+                    ApplyCctsDocumentation(child, elementDeclaration, annotationFallback);
+
+                    parent.Children.Add(child);
+
+                    if (!string.IsNullOrEmpty(childTypeName))
                     {
-                        string parentTypeNamespace = _TypeNamespace.TryGetValue(typeName, out string parentNamespace)
-                            ? parentNamespace
-                            : string.Empty;
-                        namespacePrefix = ResolvePrefix(parentTypeNamespace, options);
+                        queue.Enqueue(new PendingExpansion(child, childTypeName, childPathTypes));
                     }
                 }
+            }
+        } // !ExpandHierarchy()
 
-                if (string.IsNullOrEmpty(childName))
+        /// <summary>
+        /// A queued element whose children still have to be expanded from the given complex type.
+        /// </summary>
+        private sealed class PendingExpansion
+        {
+            public PendingExpansion(Element parent, string typeName, HashSet<string> pathTypes)
+            {
+                Parent = parent;
+                TypeName = typeName;
+                PathTypes = pathTypes;
+            }
+
+            /// <summary>The element whose children are produced from <see cref="TypeName"/>.</summary>
+            public Element Parent { get; }
+
+            /// <summary>The complex type that defines the children of <see cref="Parent"/>.</summary>
+            public string TypeName { get; }
+
+            /// <summary>
+            /// The complex types already expanded along the path from the root to <see cref="Parent"/>.
+            /// Used by the per-path cycle guard; ignored when expanding shared types only once.
+            /// </summary>
+            public HashSet<string> PathTypes { get; }
+        } // !PendingExpansion
+
+        /// <summary>
+        /// Reads the CCTS documentation (<c>ccts:Definition</c> and <c>ccts:Cardinality</c>) from the
+        /// <c>xsd:annotation/xsd:documentation</c> of an element declaration and stores it on the
+        /// target element.
+        /// </summary>
+        /// <remarks>
+        /// The annotation is looked up first on the local declaration (e.g. the <c>ref</c> inside a
+        /// complex type) and, if absent there, on the referenced global element declaration. The
+        /// CCTS elements are matched by their local name so the lookup is independent of the
+        /// namespace prefix used in the schema.
+        /// </remarks>
+        private static void ApplyCctsDocumentation(Element target, XElement primary, XElement fallback)
+        {
+            string definition = null;
+            string cardinality = null;
+
+            foreach (XElement declaration in new[] { primary, fallback })
+            {
+                if (declaration == null)
                 {
                     continue;
                 }
 
-                string childXPath = string.Concat(parent.XPath, "/", namespacePrefix, ":", childName);
-
-                Element child = new Element
+                XElement annotation = declaration.Element(_Xs + "annotation");
+                if (annotation == null)
                 {
-                    Name = $"{namespacePrefix}:{childName}",
-                    XPath = childXPath,
-                    TypeName = childTypeName ?? string.Empty,
-                    XsdCardinality = new Cardinality(minOccurs.ToString(), maxOccurs.ToString())
-                };
+                    continue;
+                }
 
-                parent.Children.Add(child);
-
-                if (!string.IsNullOrEmpty(childTypeName))
+                foreach (XElement documentation in annotation.Elements(_Xs + "documentation"))
                 {
-                    ExpandChildren(child, childTypeName, options, new HashSet<string>(visitedTypes));
+                    if (definition == null)
+                    {
+                        XElement definitionElement = documentation.Descendants()
+                            .FirstOrDefault(e => e.Name.LocalName == "Definition");
+                        if (definitionElement != null)
+                        {
+                            definition = definitionElement.Value;
+                        }
+                    }
+
+                    if (cardinality == null)
+                    {
+                        XElement cardinalityElement = documentation.Descendants()
+                            .FirstOrDefault(e => e.Name.LocalName == "Cardinality");
+                        if (cardinalityElement != null)
+                        {
+                            cardinality = cardinalityElement.Value;
+                        }
+                    }
+                }
+
+                if (definition != null && cardinality != null)
+                {
+                    break;
                 }
             }
 
-            visitedTypes.Remove(typeName);
-        } // !ExpandChildren()
+            if (!string.IsNullOrWhiteSpace(definition))
+            {
+                target.Description = definition.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(cardinality))
+            {
+                Cardinality parsed = Cardinality.FromString(cardinality.Trim());
+                if (parsed != null)
+                {
+                    target.XsdCardinality = parsed;
+                }
+            }
+        } // !ApplyCctsDocumentation()
 
         private static IEnumerable<XElement> CollectElementDeclarations(XElement complexType)
         {
@@ -510,5 +715,24 @@ namespace FactoorSharp.FacturXDocumentationParser.XRechnung3
         /// Used when deriving element XPaths from the schema.
         /// </summary>
         public Dictionary<string, string> NamespacePrefixes { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Controls how shared complex types are expanded into the element hierarchy.
+        /// <para>
+        /// <see langword="false"/> (default): every element occurrence is fully expanded; a complex
+        /// type that is referenced from several parents is expanded once per parent. Cycles are
+        /// still cut by a per-path guard. This produces the complete per-occurrence tree expected
+        /// for shallow, tree-shaped schemas such as the EN16931 CII (Factur-X) profile.
+        /// </para>
+        /// <para>
+        /// <see langword="true"/>: each complex type is expanded only once globally; later
+        /// occurrences of the same type are emitted as leaves. This is required for highly
+        /// interconnected and recursive schema sets such as OASIS UBL 2.1, where the per-occurrence
+        /// expansion explodes combinatorially (millions of nodes) because shared aggregate
+        /// components (<c>PartyType</c>, <c>AddressType</c>, <c>ItemType</c>, …) reference each
+        /// other.
+        /// </para>
+        /// </summary>
+        public bool ExpandSharedTypesOnce { get; set; }
     }
 }
