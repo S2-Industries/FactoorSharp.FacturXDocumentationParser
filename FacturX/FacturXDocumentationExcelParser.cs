@@ -30,20 +30,16 @@ using MiniExcelLibs;
 namespace FactoorSharp.FacturXDocumentationParser.FacturX
 {
     /// <summary>
-    /// Reads the worksheet "Factur-X CII D22B EXTENDED" with MiniExcel and returns a list of <see cref="FacturXElementDocumentation"/>.
+    /// Reads the worksheet "Factur-X CII D22B EXTENDED" (since Factur-X 1.10.0: "Factur-X CII D25A-1 EXTENDED") with MiniExcel and returns a list of <see cref="FacturXElementDocumentation"/>.
     /// Reading starts after the row that contains "EN16931 Semantic Cardinality" in any column.
     /// </summary>
     internal sealed class DocumentationExcelParser
     {
         private const string _DefaultProfile = "EXTENDED";
-        private readonly static Dictionary<string, string> _WorksheetNames = new Dictionary<string, string>()
-        {
-            { "BASIC", "Factur-X CII D22B BASIC" },
-            { "BASIC WL", "Factur-X CII D22B BASIC WL" },
-            { "MINIMUM", "Factur-X CII D22B MINIMUM" },
-            { "EN16931", "Factur-X CII D22B EN16931" },
-            { "EXTENDED", "Factur-X CII D22B EXTENDED" }
-        };
+        private readonly static string[] _Profiles = { "BASIC", "BASIC WL", "MINIMUM", "EN16931", _DefaultProfile };
+
+        // The worksheet names contain the CII version: D22B up to Factur-X 1.09.x, D25A-1 since Factur-X 1.10.0.
+        private readonly static string[] _CiiVersions = { "D25A-1", "D22B" };
 
 
         public static async Task<IReadOnlyList<FacturXElementDocumentation>> ParseAsync(string excelFilePath)
@@ -51,17 +47,12 @@ namespace FactoorSharp.FacturXDocumentationParser.FacturX
             var profileDataMap = new Dictionary<string, IReadOnlyList<FacturXElementDocumentation>>();
 
             // read all available profile tabs and mark support in the main list
-            foreach (KeyValuePair<string, string> profileWorksheet in _WorksheetNames)
+            foreach (string profile in _Profiles)
             {
                 IReadOnlyList<FacturXElementDocumentation> elements =
-                    await _ParseAsync(excelFilePath, profileWorksheet.Value);
+                    await _ParseAsync(excelFilePath, profile);
 
-                profileDataMap[profileWorksheet.Key] = elements;
-            }
-
-            if (!_WorksheetNames.ContainsKey(_DefaultProfile))
-            {
-                return new List<FacturXElementDocumentation>();
+                profileDataMap[profile] = elements;
             }
 
             // use default profile as the base, seek in the other profile tabs
@@ -84,7 +75,7 @@ namespace FactoorSharp.FacturXDocumentationParser.FacturX
         } // !ParseAsync()
 
 
-        private static async Task<IReadOnlyList<FacturXElementDocumentation>> _ParseAsync(string excelFilePath, string worksheetName)
+        private static async Task<IReadOnlyList<FacturXElementDocumentation>> _ParseAsync(string excelFilePath, string profile)
         {
 
             if (string.IsNullOrWhiteSpace(excelFilePath))
@@ -95,6 +86,15 @@ namespace FactoorSharp.FacturXDocumentationParser.FacturX
             if (!File.Exists(excelFilePath))
             {
                 throw new FileNotFoundException("Excel file not found.", excelFilePath);
+            }
+
+            List<string> worksheetNames = MiniExcel.GetSheetNames(excelFilePath);
+            string worksheetName = _CiiVersions
+                .Select(ciiVersion => $"Factur-X CII {ciiVersion} {profile}")
+                .FirstOrDefault(name => worksheetNames.Contains(name));
+            if (worksheetName == null)
+            {
+                throw new InvalidDataException($"No worksheet for profile {profile} found in {excelFilePath}.");
             }
 
             List<FacturXElementDocumentation> result = new List<FacturXElementDocumentation>();
